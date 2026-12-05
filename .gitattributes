@@ -1,0 +1,7 @@
+# 强制统一 LF 换行符，防止 Windows CRLF 破坏容器内 shell 脚本和 git apply
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.patch text eol=lf
+*.diff text eol=lf
+*.jsonl text eol=lf

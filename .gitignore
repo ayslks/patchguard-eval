@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+
+# Test & Lint
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environment & Secrets
+.env
+.env.local
+
+# Eval run outputs & temporary workspace
+runs/
+reports/
+*.html
+!src/patchguard/report/templates/*.html*
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
