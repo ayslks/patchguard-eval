@@ -3,7 +3,8 @@ FROM python:3.11-slim
 # 避免交互提示并禁用 Python 输出缓冲，便于实时捕获日志
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/workspace
 
 # 仅安装最小必要工具：git 与基础 CA 证书
 RUN apt-get update && apt-get install -y --no-install-recommends \
