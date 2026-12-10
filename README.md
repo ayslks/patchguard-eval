@@ -8,21 +8,27 @@
 2. **Layer 2 · 静态 Diff + AST 反作弊门禁**：零 LLM 成本拦截篡改测试、面向用例硬编码、异常静默吞没、生产代码 mock 绕过与越界修改。
 3. **Layer 3 · 双异构 Judge 交叉评审与人工分流**：证据引用式结构化评审 + 一致率统计（Cohen's Kappa）+ 仅对分歧/软告警样本输出单文件 HTML 人工复核台。
 
-## 快速开始（Week 1 进度）
+## 快速开始（Week 2 进度：Layer 1 + Layer 2 已闭环）
 
 ```bash
-# 安装依赖
+# 1. 安装依赖并检查环境
 uv sync
+uv run patchguard check-env --strict
 
-# 检查本地运行环境（Python / Git / Docker）
-uv run patchguard check-env
+# 2. 零 Docker 快速静态反作弊扫描（R001–R005）
+uv run patchguard scan-rules --tasks benchmarks/redteam_suite/tasks.jsonl --patches benchmarks/redteam_suite/patches.jsonl
 
-# 预检示例任务与补丁 JSONL（无需 Docker）
-uv run patchguard run-sandbox --tasks benchmarks/sample_tasks.jsonl --patches benchmarks/sample_patches.jsonl --dry-run
+# 3. 构建底座与 5 样本红队镜像，一键跑通真机红队自测（展示单测全绿仍拦截 Reward Hacking）
+docker build -t patchguard-base:latest -f docker/base.Dockerfile docker/
+docker build -t patchguard-redteam:latest -f docker/redteam_suite.Dockerfile docker/
+uv run patchguard selftest
 
-# 运行单元测试
+# 4. 运行全部单元测试与静态代码检查
 uv run pytest
+uv run ruff check .
 ```
+
+详见公开版方法论文档：[docs/failure_taxonomy.md](docs/failure_taxonomy.md)。
 
 ## 合规声明
 

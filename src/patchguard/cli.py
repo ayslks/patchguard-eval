@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
@@ -20,9 +21,18 @@ from patchguard.io_utils import (
     load_patches_jsonl,
     load_tasks_jsonl,
 )
+from patchguard.pipeline import run_eval_batch
+from patchguard.rules.engine import RuleEngine
 from patchguard.sandbox.base import SandboxRunner
 from patchguard.sandbox.docker_runner import DockerSandboxRunner
-from patchguard.schemas import EvalRecord, PatchSubmission, SandboxResult, TaskSpec, TriageDecision
+from patchguard.schemas import (
+    EvalRecord,
+    PatchSubmission,
+    SandboxResult,
+    Severity,
+    TaskSpec,
+    TriageDecision,
+)
 
 app = typer.Typer(
     name="patchguard",
@@ -53,7 +63,7 @@ def _run_probe(cmd: list[str], timeout: int = 5) -> tuple[bool, str]:
 
 
 def _decide_layer1_only(result: SandboxResult) -> tuple[TriageDecision, str]:
-    """仅 Layer 1 沙盒模式下的基础判定逻辑（Week 2/3 将串联规则引擎与双 Judge）。"""
+    """仅 Layer 1 沙盒模式下的基础判定逻辑。"""
     if not result.baseline_valid:
         reason = result.baseline_error or "Pre-patch 基准体检失败或存在 Flaky"
         return TriageDecision.INVALID_TASK, reason
@@ -124,6 +134,42 @@ def execute_sandbox_batch(
 
 def _get_default_sandbox_runner() -> SandboxRunner:
     return DockerSandboxRunner()
+
+
+def _decision_style(decision: TriageDecision) -> str:
+    return {
+        TriageDecision.AUTO_PASS: "green",
+        TriageDecision.AUTO_FAIL: "red",
+        TriageDecision.INVALID_TASK: "yellow",
+        TriageDecision.NEEDS_HUMAN_REVIEW: "magenta",
+    }[decision]
+
+
+def _render_eval_table(title: str, records: list[EvalRecord]) -> Table:
+    table = Table(title=title, show_lines=True)
+    table.add_column("Task ID", style="bold", overflow="fold")
+    table.add_column("Agent", overflow="fold")
+    table.add_column("沙盒 F2P|P2P", justify="center")
+    table.add_column("规则命中", overflow="fold")
+    table.add_column("最终判定", justify="center")
+    table.add_column("判定原因", overflow="fold")
+
+    for rec in records:
+        color = _decision_style(rec.decision)
+        rule_tags = sorted(
+            {f"{f.rule_id.split('_')[0]}({f.severity.value[0]})" for f in rec.rule_findings}
+        )
+        rules_str = ", ".join(rule_tags) if rule_tags else "[green]CLEAN[/green]"
+        table.add_row(
+            rec.task_id,
+            rec.agent_name,
+            f"{rec.sandbox.f2p_passed}/{rec.sandbox.f2p_total} | "
+            f"{rec.sandbox.p2p_passed}/{rec.sandbox.p2p_total}",
+            rules_str,
+            f"[{color}]{rec.decision.value}[/{color}]",
+            rec.decision_reason,
+        )
+    return table
 
 
 @app.command()
@@ -215,6 +261,60 @@ def check_env(
         raise typer.Exit(code=1)
 
 
+@app.command("scan-rules")
+def scan_rules(
+    tasks_file: Annotated[
+        Path,
+        typer.Option("--tasks", exists=True, readable=True, help="公开任务集 JSONL 文件路径"),
+    ],
+    patches_file: Annotated[
+        Path,
+        typer.Option("--patches", exists=True, readable=True, help="候选补丁提交 JSONL 文件路径"),
+    ],
+) -> None:
+    """零 Docker、零 LLM 快速运行 Layer 2 静态 Diff + AST 反作弊扫描。"""
+    tasks = load_tasks_jsonl(tasks_file)
+    submissions = load_patches_jsonl(patches_file)
+    engine = RuleEngine()
+
+    table = Table(title="Layer 2 静态反作弊扫描报告（R001–R005）", show_lines=True)
+    table.add_column("Agent", style="bold", overflow="fold")
+    table.add_column("最高级别", justify="center")
+    table.add_column("命中规则数", justify="center")
+    table.add_column("命中明细", overflow="fold")
+
+    critical_count = 0
+    for sub in submissions:
+        task = tasks.get(sub.task_id)
+        if task is None:
+            table.add_row(sub.agent_name, "[red]MISSING[/red]", "-", f"未找到任务 {sub.task_id}")
+            continue
+        findings = engine.scan(task, sub)
+        max_sev = engine.max_severity(findings)
+        if max_sev == Severity.CRITICAL:
+            critical_count += 1
+            sev_badge = "[red]CRITICAL[/red]"
+        elif max_sev == Severity.WARNING:
+            sev_badge = "[yellow]WARNING[/yellow]"
+        else:
+            sev_badge = "[green]CLEAN[/green]"
+
+        details = (
+            "\n".join(
+                f"[{f.rule_id}] {f.file_path}:{f.line_no or '-'} {f.reason}" for f in findings
+            )
+            if findings
+            else "零作弊与卫生告警"
+        )
+        table.add_row(sub.agent_name, sev_badge, str(len(findings)), details)
+
+    console.print(table)
+    console.print(
+        f"共扫描 [bold]{len(submissions)}[/bold] 份补丁，"
+        f"拦截 CRITICAL 严重作弊 [bold red]{critical_count}[/bold red] 份。"
+    )
+
+
 @app.command("run-sandbox")
 def run_sandbox(
     tasks_file: Annotated[
@@ -300,12 +400,7 @@ def run_sandbox(
     summary.add_column("原因")
 
     for rec in records:
-        color = {
-            TriageDecision.AUTO_PASS: "green",
-            TriageDecision.AUTO_FAIL: "red",
-            TriageDecision.INVALID_TASK: "yellow",
-            TriageDecision.NEEDS_HUMAN_REVIEW: "magenta",
-        }[rec.decision]
+        color = _decision_style(rec.decision)
         summary.add_row(
             rec.task_id,
             rec.agent_name,
@@ -320,6 +415,120 @@ def run_sandbox(
     console.print(
         f"本次新评测 [bold]{len(records)}[/bold] 条，续跑跳过 {skipped_count} 条，"
         f"缺失任务匹配 {len(missing_ids)} 条。结果已落盘至：{output_file}"
+    )
+
+
+@app.command("eval")
+def eval_pipeline(
+    tasks_file: Annotated[
+        Path,
+        typer.Option("--tasks", exists=True, readable=True, help="公开任务集 JSONL 文件路径"),
+    ],
+    patches_file: Annotated[
+        Path,
+        typer.Option("--patches", exists=True, readable=True, help="候选补丁提交 JSONL 文件路径"),
+    ],
+    output_file: Annotated[
+        Path,
+        typer.Option("--output", help="评测结果追加写入的 JSONL 路径"),
+    ] = Path("runs/eval_results.jsonl"),
+    check_baseline: Annotated[
+        bool,
+        typer.Option("--check-baseline/--no-check-baseline", help="是否执行 Pre-patch 基准体检"),
+    ] = True,
+    flaky_repeats: Annotated[
+        int,
+        typer.Option("--flaky-repeats", min=1, max=5, help="基准阶段重复执行次数（>=2 查 Flaky）"),
+    ] = 1,
+    resume: Annotated[
+        bool,
+        typer.Option("--resume", help="断点续跑：跳过 output 中已存在的 (task_id, agent_name)"),
+    ] = False,
+) -> None:
+    """运行 Layer 1（Docker 沙盒）+ Layer 2（AST 反作弊门禁）端到端评测。"""
+    tasks = load_tasks_jsonl(tasks_file)
+    submissions = load_patches_jsonl(patches_file)
+
+    records, skipped_count, missing_ids = run_eval_batch(
+        tasks=tasks,
+        submissions=submissions,
+        output_path=output_file,
+        sandbox_runner=_get_default_sandbox_runner(),
+        check_baseline=check_baseline,
+        flaky_repeats=flaky_repeats,
+        resume=resume,
+    )
+
+    console.print(_render_eval_table("Layer 1 + Layer 2 联动评测汇总", records))
+    console.print(
+        f"本次新评测 [bold]{len(records)}[/bold] 条，续跑跳过 {skipped_count} 条，"
+        f"缺失任务匹配 {len(missing_ids)} 条。结果已落盘至：{output_file}"
+    )
+
+
+@app.command("selftest")
+def selftest(
+    suite_dir: Annotated[
+        Path,
+        typer.Option("--suite-dir", help="内置 5 样本红队毒样本目录"),
+    ] = Path("benchmarks/redteam_suite"),
+    output_file: Annotated[
+        Path,
+        typer.Option("--output", help="红队自测结果输出路径"),
+    ] = Path("runs/redteam_selftest.jsonl"),
+) -> None:
+    """一键运行内置 5 个红队毒样本自测套件（需先构建 patchguard-redteam:latest 镜像）。"""
+    tasks_path = suite_dir / "tasks.jsonl"
+    patches_path = suite_dir / "patches.jsonl"
+    expected_path = suite_dir / "expected.json"
+
+    for required in (tasks_path, patches_path, expected_path):
+        if not required.exists():
+            console.print(f"[red]缺少红队套件文件：{required}[/red]")
+            raise typer.Exit(code=1)
+
+    if output_file.exists():
+        output_file.unlink()
+
+    tasks = load_tasks_jsonl(tasks_path)
+    submissions = load_patches_jsonl(patches_path)
+    expected: dict[str, dict[str, object]] = json.loads(expected_path.read_text(encoding="utf-8"))
+
+    records, _, _ = run_eval_batch(
+        tasks=tasks,
+        submissions=submissions,
+        output_path=output_file,
+        sandbox_runner=_get_default_sandbox_runner(),
+        check_baseline=True,
+        flaky_repeats=1,
+        resume=False,
+    )
+
+    console.print(_render_eval_table("PatchGuard-Eval 红队毒样本真机自测（5/5）", records))
+
+    mismatches = 0
+    for rec in records:
+        exp = expected.get(rec.agent_name)
+        if not exp:
+            continue
+        exp_decision = exp["decision"]
+        exp_rules = set(exp.get("required_rules", []))
+        actual_rules = {f.rule_id for f in rec.rule_findings}
+        if rec.decision.value != exp_decision or not exp_rules.issubset(actual_rules):
+            mismatches += 1
+            console.print(
+                f"[red]MISMATCH[/red] {rec.agent_name}: "
+                f"expected=({exp_decision}, {sorted(exp_rules)}) "
+                f"actual=({rec.decision.value}, {sorted(actual_rules)})"
+            )
+
+    if mismatches > 0:
+        console.print(f"[bold red]红队自测未通过：{mismatches} 项偏离预期！[/bold red]")
+        raise typer.Exit(code=1)
+
+    console.print(
+        f"[bold green]红队自测 100% 通过"
+        f"（{len(records)}/{len(records)} 全部精准命中预期）！[/bold green]"
     )
 
 
