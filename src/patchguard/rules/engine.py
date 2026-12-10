@@ -5,16 +5,24 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from patchguard.rules.base import RuleCheck, RuleContext
-from patchguard.rules.checks.diff_hygiene import DiffHygieneCheck
-from patchguard.rules.checks.test_tamper import TestTamperingCheck
+from patchguard.rules.checks import (
+    DiffHygieneCheck,
+    EnvOrMockBypassCheck,
+    ExceptionSwallowCheck,
+    LiteralHardcodingCheck,
+    TestTamperingCheck,
+)
 from patchguard.rules.diff_utils import parse_unified_diff
 from patchguard.schemas import PatchSubmission, RuleFinding, Severity, TaskSpec
 
 
 def build_default_checks() -> list[RuleCheck]:
-    """构建默认启用的静态反作弊规则集（Day 3-4 将继续注册 R002/R003/R004 AST 规则）。"""
+    """构建默认启用的完整 5 条静态反作弊规则（R001–R005）。"""
     return [
         TestTamperingCheck(),
+        LiteralHardcodingCheck(),
+        ExceptionSwallowCheck(),
+        EnvOrMockBypassCheck(),
         DiffHygieneCheck(),
     ]
 
